@@ -444,7 +444,8 @@ module module_cplfields
   !> @brief Realize ESMF fields for connected coupling fields
   !>
   !> @param[inout] state Set to either import (i) or export (o)
-  !> @param[in] grid ESMF grid object
+  !> @param[in] grid ESMF grid object (FV3)
+  !> @param[in] mesh ESMF mesh object (MPAS)
   !> @param[in] numLevels Number of vertical levels
   !> @param[in] numSoilLayers Number of soil layers
   !> @param[in] numTracers Number of tracers
@@ -457,14 +458,14 @@ module module_cplfields
   !> @author
   subroutine realizeConnectedCplFields(state, grid, &
                                        numLevels, numSoilLayers, numTracers, &
-                                       fields_info, state_tag, fieldList, fill_value, rc)
+                                       fields_info, state_tag, fieldList, fill_value, rc, mesh)
 
     use field_manager_mod,  only: MODEL_ATMOS
     use tracer_manager_mod, only: get_number_tracers, get_tracer_names
     use module_cplscalars,  only: flds_scalar_name, flds_scalar_num, SetScalarField
 
     type(ESMF_State),            intent(inout)  :: state
-    type(ESMF_Grid),                intent(in)  :: grid
+    type(ESMF_Grid),      optional, intent(in)  :: grid
     integer,                        intent(in)  :: numLevels
     integer,                        intent(in)  :: numSoilLayers
     integer,                        intent(in)  :: numTracers
@@ -472,6 +473,7 @@ module module_cplfields
     character(len=*),               intent(in)  :: state_tag                              !< Import or export.
     type(ESMF_Field), dimension(:), intent(out) :: fieldList
     real(ESMF_KIND_R8), optional  , intent(in)  :: fill_value
+    type(ESMF_Mesh),      optional, intent(in)  :: mesh
     integer,                        intent(out) :: rc
 
     ! local variables
@@ -497,7 +499,7 @@ module module_cplfields
     call ESMF_StateGet(state, stateintent=stateintent, rc=rc)
     if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
 
-    if (stateintent == ESMF_STATEINTENT_EXPORT) then
+    if (stateintent == ESMF_STATEINTENT_EXPORT .and. present(grid)) then
       call get_number_tracers(MODEL_ATMOS, num_tracers=tracerCount)
       allocate(tracerNames(tracerCount), tracerUnits(tracerCount))
       do item = 1, tracerCount
@@ -516,7 +518,11 @@ module module_cplfields
         else
           call ESMF_StateGet(state, field=field, itemName=trim(fields_info(item)%name), rc=rc)
           if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
-          call ESMF_FieldEmptySet(field, grid=grid, rc=rc)
+          if (present(mesh)) then
+            call ESMF_FieldEmptySet(field, mesh=mesh, meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
+          else
+            call ESMF_FieldEmptySet(field, grid=grid, rc=rc)
+          end if
           if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
           select case (fields_info(item)%type)
           case ('l','layer')
