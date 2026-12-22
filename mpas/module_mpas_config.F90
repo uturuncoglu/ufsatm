@@ -109,6 +109,7 @@ module module_mpas_config
   integer :: pio_numiotasks
   integer :: pio_rearranger
   integer :: pio_root
+  character(len=256) :: mesh_atm = ''  ! ESMF mesh file (coupled runs)
   logical :: pio_subsystem_output_file_created = .false.
   integer :: pio_subsystem_output_record = 1
   integer, parameter :: TIMELEVEL_NOW = 1 ! current time

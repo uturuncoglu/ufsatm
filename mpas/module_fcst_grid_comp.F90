@@ -21,7 +21,14 @@ module module_fcst_grid_comp
                                 pio_rearranger, pio_root
   use CCPP_data,          only: GFS_control
   use mpas_log,           only: mpas_log_write
-  use mpas_derived_types, only: MPAS_LOG_CRIT
+  use mpas_derived_types, only: MPAS_LOG_CRIT, mpas_pool_type
+  use mpas_pool_routines, only: mpas_pool_get_subpool, mpas_pool_get_array
+  use ufs_mpas_io,        only: domain_ptr
+  use module_mpas_config, only: nCellsSolve, nCellsGlobal, nVertLevels, mesh_atm
+  use module_cplfields,   only: importFieldsInfo, exportFieldsInfo, importFields, exportFields, &
+                                realizeConnectedCplFields
+  use module_cplscalars,  only: flds_scalar_name, flds_scalar_num, flds_scalar_index_nx, &
+                                flds_scalar_index_ny, flds_scalar_index_ntile, State_SetScalar
 
   implicit none
   private
@@ -266,8 +273,22 @@ contains
     type(esmf_Clock)    :: clock
     integer,intent(out) :: rc
 
+    integer :: i
+
     ! Initialize ESMF error message.
     rc = ESMF_SUCCESS
+
+    do i = 1, size(importFieldsInfo)
+      call NUOPC_Advertise(importState, StandardName=trim(importFieldsInfo(i)%name), &
+                           SharePolicyField='share', rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+    end do
+
+    do i = 1, size(exportFieldsInfo)
+      call NUOPC_Advertise(exportState, StandardName=trim(exportFieldsInfo(i)%name), &
+                           SharePolicyField='share', rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+    end do
 
   end subroutine fcst_advertise
   
@@ -280,8 +301,51 @@ contains
     type(esmf_Clock)    :: clock
     integer,intent(out) :: rc
 
+    ! Locals
+    type(ESMF_DistGrid)     :: distGrid
+    type(ESMF_Mesh), target :: mesh
+    type(ESMF_Mesh), pointer :: meshp
+    type(mpas_pool_type), pointer :: meshPool
+    integer, pointer        :: indexToCellID(:)
+
     ! Initialize ESMF error message.
     rc = ESMF_SUCCESS
+
+    ! ESMF mesh for MPAS cells (coupled runs only, mesh_atm from ufs.configure)
+    meshp => null()
+    if (len_trim(mesh_atm) > 0) then
+      ! Mesh with owned cells (same order as physics columns)
+      call mpas_pool_get_subpool(domain_ptr % blocklist % structs, 'mesh', meshPool)
+      call mpas_pool_get_array(meshPool, 'indexToCellID', indexToCellID)
+      distGrid = ESMF_DistGridCreate(arbSeqIndexList=indexToCellID(1:nCellsSolve), rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      mesh = ESMF_MeshCreate(filename=trim(mesh_atm), fileformat=ESMF_FILEFORMAT_ESMFMESH, &
+                             elementDistgrid=distGrid, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      meshp => mesh
+    end if
+
+    call realizeConnectedCplFields(exportState, numLevels=nVertLevels, numSoilLayers=GFS_control%lsoil, &
+         numTracers=0, fields_info=exportFieldsInfo, state_tag='MPAS Export', fieldList=exportFields, &
+         fill_value=0.0_ESMF_KIND_R8, rc=rc, mesh=meshp)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+
+    if (flds_scalar_num > 0) then
+      call State_SetScalar(real(nCellsGlobal,ESMF_KIND_R8), flds_scalar_index_nx, exportState, &
+                           flds_scalar_name, flds_scalar_num, rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      call State_SetScalar(1.0_ESMF_KIND_R8, flds_scalar_index_ny, exportState, &
+                           flds_scalar_name, flds_scalar_num, rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      call State_SetScalar(1.0_ESMF_KIND_R8, flds_scalar_index_ntile, exportState, &
+                           flds_scalar_name, flds_scalar_num, rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+    end if
+
+    call realizeConnectedCplFields(importState, numLevels=nVertLevels, numSoilLayers=GFS_control%lsoil, &
+         numTracers=0, fields_info=importFieldsInfo, state_tag='MPAS Import', fieldList=importFields, &
+         fill_value=9.99e20_ESMF_KIND_R8, rc=rc, mesh=meshp)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
 
   end subroutine fcst_realize
   
@@ -337,10 +401,72 @@ contains
     endif
     call atmos_model_output (Atmos)
 
+    call fcst_export(rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+
     ! Timing info (debug mode)
     if (mype == 0) write(*,'(A,I16,A,F16.6)')'PASS(fcstRUN phase 1), n_atmsteps = ', &
                                                n_atmsteps,' time is ',mpi_wtime()-tbeg1
   end subroutine fcst_run_phase_1
+
+  ! ###########################################################################################
+  ! Fill connected export fields from CCPP physics data (fluxes positive downward,
+  ! SW bands as in FV3 setup_exportdata, requires cplflx=.true.).
+  ! ###########################################################################################
+  subroutine fcst_export(rc)
+    use CCPP_data, only: statein => GFS_statein, surface => GFS_sfcprop, &
+                         radiation => GFS_radtend, diag => GFS_intdiag, &
+                         coupling => GFS_coupling
+    integer, intent(out) :: rc
+
+    integer :: n, i
+    character(len=ESMF_MAXSTR)  :: fieldName
+    real(ESMF_KIND_R8), pointer :: fptr(:)
+    real(ESMF_KIND_R8)          :: rho(nCellsSolve)
+    real(ESMF_KIND_R8), parameter :: cp = 1004.5d0, rd = 287.05d0, rv = 461.5d0
+
+    rc = ESMF_SUCCESS
+
+    do i = 1, nCellsSolve
+      rho(i) = statein%prsl(i,1) / (rd * statein%tgrs(i,1) * &
+               (1.d0 + (rv/rd - 1.d0) * statein%qgrs(i,1,GFS_control%ntqv)))
+    end do
+
+    do n = 1, size(exportFields)
+      if (.not. ESMF_FieldIsCreated(exportFields(n))) cycle
+      call ESMF_FieldGet(exportFields(n), name=fieldName, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      if (trim(fieldName) == trim(flds_scalar_name)) cycle
+      call ESMF_FieldGet(exportFields(n), farrayPtr=fptr, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+
+      select case (trim(fieldName))
+      case ('inst_pres_height_surface')   ! Sa_pslv
+        fptr(:) = statein%pgr(1:nCellsSolve)
+      case ('inst_zonal_moment_flx')      ! Faxa_taux
+        fptr(:) = -diag%dusfci(1:nCellsSolve)
+      case ('inst_merid_moment_flx')      ! Faxa_tauy
+        fptr(:) = -diag%dvsfci(1:nCellsSolve)
+      case ('inst_sensi_heat_flx')        ! Faxa_sen
+        fptr(:) = -rho(:) * cp * surface%hflx(1:nCellsSolve)
+      case ('inst_evap_rate')             ! Faxa_evap
+        fptr(:) = -rho(:) * surface%evap(1:nCellsSolve)
+      case ('inst_net_lw_flx')            ! Faxa_lwnet
+        fptr(:) = radiation%sfcflw(1:nCellsSolve)%dnfxc - radiation%sfcflw(1:nCellsSolve)%upfxc
+      case ('inst_prec_rate')             ! Faxa_rain
+        fptr(:) = diag%rain(1:nCellsSolve) * GFS_control%rho_h2o / GFS_control%dtp
+      case ('inst_down_sw_ir_dir_flx')    ! Faxa_swndr
+        fptr(:) = coupling%dnirbmi_cpl(1:nCellsSolve)
+      case ('inst_down_sw_ir_dif_flx')    ! Faxa_swndf
+        fptr(:) = coupling%dnirdfi_cpl(1:nCellsSolve)
+      case ('inst_down_sw_vis_dir_flx')   ! Faxa_swvdr
+        fptr(:) = coupling%dvisbmi_cpl(1:nCellsSolve)
+      case ('inst_down_sw_vis_dif_flx')   ! Faxa_swvdf
+        fptr(:) = coupling%dvisdfi_cpl(1:nCellsSolve)
+      end select
+    end do
+
+  end subroutine fcst_export
 
   ! ###########################################################################################
   ! Run phase(2) for the ESMF forecast grid component

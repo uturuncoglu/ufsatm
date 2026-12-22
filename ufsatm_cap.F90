@@ -41,7 +41,7 @@ module ufsatm_cap_mod
                                     pio_numiotasks, pio_iodesc, cpl_grid_id, &
                                     cplprint_flag, first_kdt, quilting,      &
                                     quilting_restart, pio_rearranger,        &
-                                    pio_root
+                                    pio_root, mesh_atm
   use module_mpas_config,     only: mpas_output_times, mpas_restart_times
 #endif
   use module_fv3_io_def,      only: num_pes_fcst,write_groups,               &
@@ -487,6 +487,11 @@ module ufsatm_cap_mod
 
     ! set PIO debug level
     call pio_setdebuglevel(pio_debug_level)
+
+    ! ESMF mesh file for coupling
+    call NUOPC_CompAttributeGet(gcomp, name='mesh_atm', value=cvalue, isPresent=isPresent, isSet=isSet, rc=rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+    if (isPresent .and. isSet) mesh_atm = trim(cvalue)
 
 #endif
 
@@ -1710,23 +1715,26 @@ module ufsatm_cap_mod
     if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
 
 #ifdef MPAS
-    ! Setup MPAS output stream times.
-    call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
-    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
-    call init_is_restart_fh(mcurrTime, dtime, .false., outputfh_info, key='output_fh')
-    allocate(mpas_output_times(size(outputfh_info%restartFhTimes)))
-    do ifout =1,size(outputfh_info%restartFhTimes)
-       mpas_output_times(ifout)%t = outputfh_info%restartFhTimes(ifout)
-    end do
+    ! Setup MPAS output/restart stream times once (called every coupling step)
+    if (.not. allocated(mpas_output_times)) then
+       ! Setup MPAS output stream times.
+       call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
+       if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+       call init_is_restart_fh(mcurrTime, dtime, .false., outputfh_info, key='output_fh')
+       allocate(mpas_output_times(size(outputfh_info%restartFhTimes)))
+       do ifout =1,size(outputfh_info%restartFhTimes)
+          mpas_output_times(ifout)%t = outputfh_info%restartFhTimes(ifout)
+       end do
 
-    ! Setup MPAS history stream times.
-    call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
-    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
-    call init_is_restart_fh(mcurrTime, dtime, .false., restartfh_info)
-    allocate(mpas_restart_times(size(restartfh_info%restartFhTimes)))
-    do ifout =1,size(restartfh_info%restartFhTimes)
-       mpas_restart_times(ifout)%t = restartfh_info%restartFhTimes(ifout)
-    end do
+       ! Setup MPAS history stream times.
+       call ESMF_TimeIntervalGet( dtimestep, s=dtime, rc=rc )
+       if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+       call init_is_restart_fh(mcurrTime, dtime, .false., restartfh_info)
+       allocate(mpas_restart_times(size(restartfh_info%restartFhTimes)))
+       do ifout =1,size(restartfh_info%restartFhTimes)
+          mpas_restart_times(ifout)%t = restartfh_info%restartFhTimes(ifout)
+       end do
+    end if
 
     ! Setup MPAS diagnostic stream times.
     ! NOT YET IMPLEMENTED
