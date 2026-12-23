@@ -390,7 +390,10 @@ contains
     else
        Atmos%isAtCapTime = .false.
     endif
-    
+
+    call fcst_import(rc)
+    if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+
     ! Call forecast integration subroutines...
     if (dycore_only) then
        call atmos_model_dynamics (Atmos)
@@ -467,6 +470,39 @@ contains
     end do
 
   end subroutine fcst_export
+
+  ! ###########################################################################################
+  ! Ingest connected import fields into CCPP physics data (SST as in FV3 assign_importdata).
+  ! ###########################################################################################
+  subroutine fcst_import(rc)
+    use CCPP_data, only: surface => GFS_sfcprop
+    integer, intent(out) :: rc
+
+    integer :: n, i
+    character(len=ESMF_MAXSTR)  :: fieldName
+    real(ESMF_KIND_R8), pointer :: fptr(:)
+
+    rc = ESMF_SUCCESS
+
+    do n = 1, size(importFields)
+      if (.not. ESMF_FieldIsCreated(importFields(n))) cycle
+      call ESMF_FieldGet(importFields(n), name=fieldName, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+      if (trim(fieldName) == trim(flds_scalar_name)) cycle
+      call ESMF_FieldGet(importFields(n), farrayPtr=fptr, rc=rc)
+      if (ESMF_LogFoundError(rcToCheck=rc, msg=ESMF_LOGERR_PASSTHRU, line=__LINE__, file=__FILE__)) return
+
+      select case (trim(fieldName))
+      case ('sea_surface_temperature')    ! So_t
+        if (GFS_control%cplocn2atm) then
+          do i = 1, nCellsSolve
+            if (surface%oceanfrac(i) > 0.0 .and. fptr(i) > 150.0_ESMF_KIND_R8) surface%tsfco(i) = fptr(i)
+          end do
+        end if
+      end select
+    end do
+
+  end subroutine fcst_import
 
   ! ###########################################################################################
   ! Run phase(2) for the ESMF forecast grid component
